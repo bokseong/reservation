@@ -369,12 +369,13 @@ export const startReservationPayment = checkedCall({ secrets: [reservationPaymen
   if (!reservationId || !/^[0-9a-f]{64}$/i.test(token)) throw new HttpsError('invalid-argument', '예약 결제 정보가 올바르지 않습니다.');
   const reservationRef = db.doc(`reservations/${reservationId}`);
   const paymentSessionRef = db.doc(`paymentSessions/${reservationId}`);
-  const [snapshot, paymentSession] = await Promise.all([reservationRef.get(), paymentSessionRef.get()]);
+  const snapshot = await reservationRef.get();
   if (!snapshot.exists) throw new HttpsError('not-found', '예약을 찾을 수 없습니다.');
   const reservation = snapshot.data();
   if (reservation.customerTokenHash !== hashToken(token)) throw new HttpsError('permission-denied', '최초 예약 기기에서만 결제를 시작할 수 있습니다.');
   if (reservation.currentStatus !== 'payment_pending') throw new HttpsError('failed-precondition', '결제를 시작할 수 있는 예약 상태가 아닙니다.');
-  if (paymentSession.exists && paymentSession.data().paymentUrl) return { paymentUrl: paymentSession.data().paymentUrl };
+  // Always ask bank to validate the checkout.  Its endpoint renews an expired
+  // unpaid checkout while remaining idempotent for a current checkout.
   const payload = JSON.stringify({ reservationId, reservationNo: reservation.reservationNo, amount: Number(reservation.menuPrice), menuName: String(reservation.menuName || '').slice(0, 80) });
   const timestamp = String(Date.now());
   let response;
@@ -384,11 +385,10 @@ export const startReservationPayment = checkedCall({ secrets: [reservationPaymen
   const data = await response.json().catch(() => ({}));
   if (!response.ok || !data.checkoutId || !data.paymentUrl) throw new HttpsError('failed-precondition', data.error || '결제 요청을 준비하지 못했습니다.');
   return db.runTransaction(async (transaction) => {
-    const [currentReservation, currentSession] = await Promise.all([transaction.get(reservationRef), transaction.get(paymentSessionRef)]);
+    const currentReservation = await transaction.get(reservationRef);
     if (!currentReservation.exists || currentReservation.data().customerTokenHash !== hashToken(token) || currentReservation.data().currentStatus !== 'payment_pending') throw new HttpsError('failed-precondition', '결제를 시작할 수 있는 예약 상태가 아닙니다.');
-    if (currentSession.exists && currentSession.data().paymentUrl) return { paymentUrl: currentSession.data().paymentUrl };
     transaction.set(reservationRef, { paymentStatus: 'checkout_created', paymentCheckoutId: data.checkoutId, paymentStartedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-    transaction.set(paymentSessionRef, { paymentUrl: data.paymentUrl, checkoutId: data.checkoutId, createdAt: FieldValue.serverTimestamp() });
+    transaction.set(paymentSessionRef, { paymentUrl: data.paymentUrl, checkoutId: data.checkoutId, refreshedAt: FieldValue.serverTimestamp() }, { merge: true });
     return { paymentUrl: data.paymentUrl };
   });
 });
