@@ -1,6 +1,6 @@
 import { app, functions, ensureAppCheck, webPushCertificateKey } from './firebase.js?v=20261117-1';
 import { httpsCallable } from 'https://www.gstatic.com/firebasejs/13.2.0/firebase-functions.js';
-import { qs, show, operationId, friendlyError, showToast, setBusy } from './shared.js';
+import { qs, show, escapeHtml, operationId, friendlyError, showToast, setBusy } from './shared.js';
 
 const STORAGE_KEY = 'bokseong-reservation-sessions-v2';
 const LEGACY_STORAGE_KEY = 'bokseong-reservation-session-v1';
@@ -18,6 +18,7 @@ let recoveredTimer = null;
 let messaging = null;
 let foregroundMessageListener = false;
 let recoveredReservations = [];
+let noShowTimer = null;
 
 function readSessions() {
   try {
@@ -58,7 +59,7 @@ function renderSavedReservations() {
   element.innerHTML = unique.map((item) => {
     const id = item.reservationId || item.id;
     const active = id === session?.reservationId;
-    return `<button type="button" class="button button--secondary" data-saved-reservation="${id}" ${active ? 'disabled' : ''}>${item.reservationNo || '저장된 예약'}${item.menuName ? ` · ${item.menuName}` : ''}</button>`;
+    return `<button type="button" class="button button--secondary" data-saved-reservation="${escapeHtml(id)}" ${active ? 'disabled' : ''}>${escapeHtml(item.reservationNo || '저장된 예약')}${item.menuName ? ` · ${escapeHtml(item.menuName)}` : ''}</button>`;
   }).join('');
   show(element, unique.length > 1);
 }
@@ -76,7 +77,7 @@ async function initialize() {
   } finally {
     show(qs('#loading-view'), false);
   }
-  if (session?.reservationId && session?.token && Notification.permission === 'granted') registerPushDevice().catch(() => {});
+  if (session?.reservationId && session?.token && 'Notification' in window && Notification.permission === 'granted') registerPushDevice().catch(() => {});
 }
 
 async function registerPushDevice(requestPermission = false) {
@@ -137,10 +138,11 @@ function showForm() {
 
 function startTokenPolling() {
   clearInterval(recoveredTimer);
+  const reservationId = session?.reservationId;
   const refresh = async () => {
     try {
       const response = await getCustomerReservation({ reservationId: session.reservationId, customerToken: session.token });
-      renderReservation(response.data.reservation, false);
+      if (session?.reservationId === reservationId) renderReservation(response.data.reservation, false);
     } catch (error) {
       if (error?.code?.includes('not-found') || error?.code?.includes('permission-denied')) {
         saveSession(null);
@@ -154,12 +156,14 @@ function startTokenPolling() {
 }
 
 async function startRecoveredPolling() {
+  clearInterval(recoveredTimer);
+  const reservationId = session?.reservationId;
   const refresh = async () => {
     try {
       const response = await lookupReservation({ studentId: session.studentId, studentName: session.studentName, operationId: operationId(), recordLookup: false });
       recoveredReservations = (response.data.reservations || [response.data.reservation]).map((item) => ({ ...item, studentId: session.studentId, studentName: session.studentName }));
       const reservation = recoveredReservations.find((item) => item.id === session.reservationId) || response.data.reservation;
-      renderReservation(reservation, true);
+      if (session?.reservationId === reservationId) renderReservation(reservation, true);
     } catch (error) { showToast(friendlyError(error)); }
   };
   await refresh();
@@ -167,6 +171,7 @@ async function startRecoveredPolling() {
 }
 
 function renderReservation(reservation, recovered) {
+  clearTimeout(noShowTimer);
   if (['picked_up', 'cancelled'].includes(reservation.currentStatus)) {
     saveSession(null);
     clearInterval(recoveredTimer);
@@ -223,7 +228,7 @@ function renderReservation(reservation, recovered) {
   show(qs('#readonly-hint'), recovered);
   if (!recovered && session?.token) saveSession({ ...session, reservationNo: reservation.reservationNo, menuName: reservation.menuName });
   renderSavedReservations();
-  if (status === 'no_show') setTimeout(() => renderReservation(reservation, recovered), 1000);
+  if (status === 'no_show') noShowTimer = setTimeout(() => renderReservation(reservation, recovered), 1000);
 }
 
 qs('#reservation-form').addEventListener('submit', async (event) => {

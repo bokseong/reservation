@@ -3,7 +3,7 @@ import { auth, db } from './firebase-staff.js?v=20261117-1';
 import { signInWithEmailAndPassword, signInWithPopup, GoogleAuthProvider, signOut, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/13.2.0/firebase-auth.js';
 import { collection, doc, onSnapshot, orderBy, query, where, limit } from 'https://www.gstatic.com/firebasejs/13.2.0/firebase-firestore.js';
 import { httpsCallable } from 'https://www.gstatic.com/firebasejs/13.2.0/firebase-functions.js';
-import { qs, qsa, show, escapeHtml, friendlyError, showToast, operationId, statusText, formatDateTime, toDateTimeLocal, setBusy } from './shared.js';
+import { qs, qsa, show, escapeHtml, friendlyError, showToast, operationId, statusText, formatDateTime, toDateTimeLocal, seoulDateTimeToIso, setBusy } from './shared.js';
 import { availableMenuItems } from './menu.js';
 
 const getStaffSession = httpsCallable(functions, 'getStaffSession');
@@ -123,12 +123,13 @@ function renderOperations() {
     const action = button.dataset.adminAction;
     const status = current?.currentStatus;
     const enabled = Boolean(current) && (
-      (action === 'cooking_start' && status === 'called') ||
+       (action === 'cooking_start' && status === 'waiting') ||
       (action === 'cooking_complete' && status === 'preparing' && !(current.completedCookUids || []).includes(profile?.uid)) ||
-      (action === 'pickup' && ['called', 'preparing', 'ready'].includes(status)) ||
-      (['no_show', 'hold'].includes(action) && status === 'called') ||
+       (action === 'pickup' && ['ready', 'no_show'].includes(status)) ||
+       (action === 'no_show' && status === 'ready') ||
+       (action === 'hold' && ['waiting', 'preparing'].includes(status)) ||
       action === 'cancel'
-    ) && !(action === 'hold' && (queue.length <= 1 || Number(current?.holdCount || 0) >= Number(settings.maxHoldCount || 2)));
+    ) && !(action === 'hold' && (queue.length <= 1 || Number(current?.holdCount ?? 0) >= Number(settings.maxHoldCount ?? 2)));
     button.disabled = !enabled;
     button.dataset.reservationId = current?.id || '';
   });
@@ -265,7 +266,7 @@ qs('#settings-form').addEventListener('submit', async (event) => {
   try {
     await updateSettings({
       eventName: form.get('eventName'), serviceName: form.get('serviceName'), notice: form.get('notice'),
-      reservationStartAt: form.get('reservationStartAt'), reservationEndAt: form.get('reservationEndAt'),
+      reservationStartAt: seoulDateTimeToIso(form.get('reservationStartAt')), reservationEndAt: seoulDateTimeToIso(form.get('reservationEndAt')),
       noShowGraceSeconds: Number(form.get('noShowGraceSeconds')), noShowListSeconds: Number(form.get('noShowListSeconds')),
       maxHoldCount: Number(form.get('maxHoldCount')), acceptingReservations: event.currentTarget.elements.acceptingReservations.checked,
       operationId: operationId()

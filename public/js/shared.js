@@ -44,6 +44,13 @@ export function toDateTimeLocal(timestamp) {
   return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
 }
 
+// datetime-local has no timezone. Event settings are always entered as Korea time.
+export function seoulDateTimeToIso(value) {
+  const text = String(value || '');
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(text)) return '';
+  return `${text}:00+09:00`;
+}
+
 export function showToast(message, timeout = 3200) {
   const toast = qs('#toast');
   if (!toast) return;

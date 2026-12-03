@@ -34,7 +34,9 @@ const DEFAULT_SETTINGS = {
   serviceName: '먹거리 부스',
   reservationStartAt: Timestamp.fromDate(new Date('2026-11-20T03:30:00.000Z')),
   reservationEndAt: Timestamp.fromDate(new Date('2026-11-20T07:30:00.000Z')),
-  acceptingReservations: true,
+  // A newly initialized project must never accept orders before an admin sets
+  // the event window explicitly.
+  acceptingReservations: false,
   notice: '',
   breakActive: false,
   breakReason: null,
@@ -83,7 +85,9 @@ async function ensureMemberProfile(request) {
   const ref = db.doc(`staffProfiles/${user.uid}`);
   let snapshot = await ref.get();
   const email = String(user.token.email || '').toLowerCase();
-  const absoluteAdmin = BOOTSTRAP_ADMINS.has(email);
+  // The bootstrap identity must prove ownership of its email. This keeps both
+  // verified Google and verified email/password sign-in compatible.
+  const absoluteAdmin = BOOTSTRAP_ADMINS.has(email) && user.token.email_verified === true;
   if (absoluteAdmin && (!snapshot.exists || snapshot.data().role !== 'admin' || snapshot.data().active !== true)) {
     await ref.set({ name: user.token.name || snapshot.data()?.name || '총괄 관리자', email, role: 'admin', active: true, createdAt: snapshot.data()?.createdAt || FieldValue.serverTimestamp(), bootstrap: true, absoluteAdmin: true }, { merge: true });
     snapshot = await ref.get();
@@ -125,6 +129,26 @@ function hashToken(token) {
 
 async function writeRtdbLog(category, data) {
   await rtdb.ref(`logs/${category}`).push({ ...data, occurredAt: Date.now() });
+}
+
+async function writeRtdbLogSafely(category, data) {
+  try { await writeRtdbLog(category, data); }
+  catch (error) { console.error('RTDB audit log write failed', { category, message: error.message }); }
+}
+
+function eventTimeMillis(value, fallback) {
+  const milliseconds = value?.toMillis?.();
+  return Number.isFinite(milliseconds) ? milliseconds : fallback;
+}
+
+function requireBankPaymentUrl(value) {
+  let url;
+  try { url = new URL(String(value)); }
+  catch { throw new HttpsError('failed-precondition', '결제 페이지 주소가 올바르지 않습니다.'); }
+  if (url.protocol !== 'https:' || url.hostname !== 'bokseong.github.io' || !url.pathname.startsWith('/bank/')) {
+    throw new HttpsError('failed-precondition', '허용되지 않은 결제 페이지 주소입니다.');
+  }
+  return url.toString();
 }
 
 async function sendReadyNotification(reservationId, reservation) {
@@ -212,7 +236,7 @@ async function allocateNumber(counterName, prefix) {
 }
 
 async function addReservationEvent(transaction, reservationRef, reservation, input) {
-  if (reservation.lastEventId) transaction.set(db.doc(`reservationEvents/${reservation.lastEventId}`), { undoable: false }, { merge: true });
+  if (input.trackAsLastEvent !== false && reservation.lastEventId) transaction.set(db.doc(`reservationEvents/${reservation.lastEventId}`), { undoable: false }, { merge: true });
   const eventRef = db.collection('reservationEvents').doc();
   const event = {
     eventNo: input.eventNo,
@@ -281,7 +305,8 @@ async function normalizeQueue(transaction, mutation = null) {
 }
 
 async function writeOperationEvent(data) {
-  await Promise.all([db.collection('operationEvents').add({ ...data, occurredAt: FieldValue.serverTimestamp() }), writeRtdbLog('operations', data)]);
+  await db.collection('operationEvents').add({ ...data, occurredAt: FieldValue.serverTimestamp() });
+  await writeRtdbLogSafely('operations', data);
 }
 
 export const getPublicSettings = checkedCall(async () => {
@@ -293,15 +318,15 @@ export const getPublicSettings = checkedCall(async () => {
     serviceName: settings.serviceName,
     menus: availableMenuItems().map(({ id, name, price, description, emoji }) => ({ id, name, price, description, emoji })),
     acceptingReservations: settings.acceptingReservations === true,
-    acceptingNow: settings.acceptingReservations === true && now <= end,
+    acceptingNow: settings.acceptingReservations === true && now >= eventTimeMillis(settings.reservationStartAt, Number.MAX_SAFE_INTEGER) && now <= end,
     reservationStartAt: settings.reservationStartAt?.toDate?.().toISOString(),
     reservationEndAt: settings.reservationEndAt?.toDate?.().toISOString(),
     notice: settings.notice || '',
     breakActive: settings.breakActive === true,
     breakReason: settings.breakReason || null,
     breakPlannedEndAt: settings.breakPlannedEndAt?.toDate?.().toISOString() || null,
-    noShowGraceSeconds: settings.noShowGraceSeconds || 60,
-    noShowListSeconds: settings.noShowListSeconds || 180
+    noShowGraceSeconds: settings.noShowGraceSeconds ?? 60,
+    noShowListSeconds: settings.noShowListSeconds ?? 180
   };
 });
 
@@ -327,7 +352,7 @@ export const createReservation = checkedCall(async (request) => {
     if (!settingsSnapshot.exists) throw new HttpsError('failed-precondition', '행사 설정이 아직 준비되지 않았습니다.');
     const settings = settingsSnapshot.data();
     const now = Date.now();
-    if (settings.acceptingReservations !== true || now > settings.reservationEndAt.toMillis()) {
+    if (settings.acceptingReservations !== true || now < eventTimeMillis(settings.reservationStartAt, Number.MAX_SAFE_INTEGER) || now > eventTimeMillis(settings.reservationEndAt, 0)) {
       throw new HttpsError('failed-precondition', '현재는 새 예약을 받고 있지 않습니다.');
     }
     const sameStudent = await transaction.get(db.collection('reservations').where('studentIdNormalized', '==', studentId));
@@ -359,7 +384,7 @@ export const createReservation = checkedCall(async (request) => {
     transaction.set(operationRef, { result: operationResult, createdAt: FieldValue.serverTimestamp() });
     return operationResult;
   });
-  await writeRtdbLog('reservations', { action: 'apply', reservationNo, studentIdNormalized: studentId, studentName, items: order.items, itemCount: order.itemCount, menuName: order.menuName, menuPrice: order.totalPrice });
+  await writeRtdbLogSafely('reservations', { action: 'apply', reservationNo, studentIdNormalized: studentId, studentName, items: order.items, itemCount: order.itemCount, menuName: order.menuName, menuPrice: order.totalPrice });
   return result;
 });
 
@@ -374,6 +399,13 @@ export const startReservationPayment = checkedCall({ secrets: [reservationPaymen
   const reservation = snapshot.data();
   if (reservation.customerTokenHash !== hashToken(token)) throw new HttpsError('permission-denied', '최초 예약 기기에서만 결제를 시작할 수 있습니다.');
   if (reservation.currentStatus !== 'payment_pending') throw new HttpsError('failed-precondition', '결제를 시작할 수 있는 예약 상태가 아닙니다.');
+  const settings = await ensureSettings();
+  const now = Date.now();
+  if (settings.acceptingReservations !== true || now < eventTimeMillis(settings.reservationStartAt, Number.MAX_SAFE_INTEGER) || now > eventTimeMillis(settings.reservationEndAt, 0)) throw new HttpsError('failed-precondition', '현재는 결제를 시작할 수 없습니다.');
+  if (now - eventTimeMillis(reservation.createdAt, 0) > 15 * 60 * 1000) {
+    await reservationRef.set({ currentStatus: 'expired', paymentStatus: 'expired', expiredAt: FieldValue.serverTimestamp() }, { merge: true });
+    throw new HttpsError('failed-precondition', '결제 가능 시간이 지났습니다. 새로 예약해 주세요.');
+  }
   // Always ask bank to validate the checkout.  Its endpoint renews an expired
   // unpaid checkout while remaining idempotent for a current checkout.
   const payload = JSON.stringify({ reservationId, reservationNo: reservation.reservationNo, amount: Number(reservation.menuPrice), menuName: String(reservation.menuName || '').slice(0, 80) });
@@ -384,12 +416,13 @@ export const startReservationPayment = checkedCall({ secrets: [reservationPaymen
   } catch { throw new HttpsError('unavailable', '결제 서비스를 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.'); }
   const data = await response.json().catch(() => ({}));
   if (!response.ok || !data.checkoutId || !data.paymentUrl) throw new HttpsError('failed-precondition', data.error || '결제 요청을 준비하지 못했습니다.');
+  const paymentUrl = requireBankPaymentUrl(data.paymentUrl);
   return db.runTransaction(async (transaction) => {
     const currentReservation = await transaction.get(reservationRef);
     if (!currentReservation.exists || currentReservation.data().customerTokenHash !== hashToken(token) || currentReservation.data().currentStatus !== 'payment_pending') throw new HttpsError('failed-precondition', '결제를 시작할 수 있는 예약 상태가 아닙니다.');
     transaction.set(reservationRef, { paymentStatus: 'checkout_created', paymentCheckoutId: data.checkoutId, paymentStartedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-    transaction.set(paymentSessionRef, { paymentUrl: data.paymentUrl, checkoutId: data.checkoutId, refreshedAt: FieldValue.serverTimestamp() }, { merge: true });
-    return { paymentUrl: data.paymentUrl };
+    transaction.set(paymentSessionRef, { paymentUrl, checkoutId: data.checkoutId, refreshedAt: FieldValue.serverTimestamp() }, { merge: true });
+    return { paymentUrl };
   });
 });
 
@@ -401,21 +434,22 @@ export const confirmBankPayment = onRequest({ region: 'asia-northeast3', secrets
     if (!/^[A-Za-z0-9_-]{8,160}$/.test(reservationId) || !/^[A-Za-z0-9_-]{8,160}$/.test(checkoutId) || !/^[A-Za-z0-9_-]{8,160}$/.test(transactionId) || !Number.isSafeInteger(amount) || amount <= 0) throw new HttpsError('invalid-argument', '결제 확인 정보가 올바르지 않습니다.');
     const queueNo = await allocateNumber('queue', 'Q');
     const eventNo = await allocateNumber('reservationEvent', 'H');
-    let completed = false;
-    await db.runTransaction(async (transaction) => {
+    const completed = await db.runTransaction(async (transaction) => {
       const ref = db.doc(`reservations/${reservationId}`), snapshot = await transaction.get(ref);
       if (!snapshot.exists) throw new HttpsError('not-found', '예약을 찾을 수 없습니다.');
       const reservation = snapshot.data();
-      if (reservation.paymentTransactionId === transactionId) return;
+      if (reservation.paymentTransactionId === transactionId) return false;
+      const existingTransaction = await transaction.get(db.collection('reservations').where('paymentTransactionId', '==', transactionId).limit(1));
+      if (!existingTransaction.empty) throw new HttpsError('already-exists', '이미 처리된 결제 거래입니다.');
       if (reservation.currentStatus !== 'payment_pending' || reservation.paymentCheckoutId !== checkoutId || Number(reservation.menuPrice) !== amount) throw new HttpsError('failed-precondition', '예약 결제 상태가 일치하지 않습니다.');
       const active = await transaction.get(db.collection('reservations').where('currentStatus', 'in', ACTIVE).orderBy('queueOrder'));
       const queueOrder = Number(queueNo.split('-')[1]);
       const currentStatus = active.empty ? 'preparing' : 'waiting';
       const added = await addReservationEvent(transaction, ref, reservation, { eventNo, type: 'payment_confirmed', actorType: 'system', actorUid: null, actorName: '축제은행', operationId: `bank-${transactionId}`, undoable: false });
       transaction.update(ref, { currentStatus, queueOrder, teamsAhead: active.size, queueIndexAtCreation: active.size, requiredCookUids: [], completedCookUids: [], cookingStartedAt: active.empty ? FieldValue.serverTimestamp() : null, paymentStatus: 'paid', paymentTransactionId: transactionId, paidAt: FieldValue.serverTimestamp(), lastEventId: added.eventRef.id, updatedAt: FieldValue.serverTimestamp() });
-      completed = true;
+      return true;
     });
-    if (completed) await writeRtdbLog('reservations', { action: 'payment_confirmed', reservationId, checkoutId, transactionId, amount });
+    if (completed) await writeRtdbLogSafely('reservations', { action: 'payment_confirmed', reservationId, checkoutId, transactionId, amount });
     response.status(200).json({ ok: true });
   } catch (error) {
     response.status(error instanceof HttpsError && error.code === 'permission-denied' ? 403 : 400).json({ error: error.message || '결제 확인을 처리하지 못했습니다.' });
@@ -438,8 +472,8 @@ export const lookupReservation = checkedCall(async (request) => {
     const eventNo = await allocateNumber('reservationEvent', 'H');
     await db.runTransaction(async (transaction) => {
       const current = (await transaction.get(document.ref)).data();
-      const added = await addReservationEvent(transaction, document.ref, current, { eventNo, type: 'relookup', actorType: 'customer', actorUid: request.auth?.uid || null, actorName: '본인', operationId, undoable: false });
-      transaction.update(document.ref, { lastEventId: added.eventRef.id, relookupCount: FieldValue.increment(1) });
+      await addReservationEvent(transaction, document.ref, current, { eventNo, type: 'relookup', actorType: 'customer', actorUid: request.auth?.uid || null, actorName: '본인', operationId, undoable: false, trackAsLastEvent: false });
+      transaction.update(document.ref, { relookupCount: FieldValue.increment(1) });
     });
   }
   return { reservation: publicReservation(document.id, document.data()), reservations: documents.map((item) => publicReservation(item.id, item.data())), recoveredViewOnly: true };
@@ -465,6 +499,8 @@ export const registerNotificationDevice = checkedCall(async (request) => {
   const reservation = await reservationRef.get();
   if (!reservation.exists || reservation.data().customerTokenHash !== hashToken(customerToken)) throw new HttpsError('permission-denied', '최초 예약 기기에서만 알림을 연결할 수 있습니다.');
   const deviceRef = reservationRef.collection('notificationTokens').doc(hashToken(fcmToken));
+  const devices = await reservationRef.collection('notificationTokens').get();
+  if (!devices.docs.some((item) => item.id === deviceRef.id) && devices.size >= 5) throw new HttpsError('resource-exhausted', '예약당 알림 기기는 최대 5대까지 등록할 수 있습니다.');
   await deviceRef.set({ fcmToken, createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
   return { ok: true };
 });
@@ -480,13 +516,14 @@ export const cancelOwnReservation = checkedCall(async (request) => {
     if (!snapshot.exists) throw new HttpsError('not-found', '예약이 없습니다.');
     const reservation = snapshot.data();
     if (reservation.customerTokenHash !== hashToken(token)) throw new HttpsError('permission-denied', '최초 예약 기기에서만 취소할 수 있습니다.');
+    if (reservation.paymentStatus === 'paid') throw new HttpsError('failed-precondition', '결제 완료 예약은 환불 확인이 필요해 온라인에서 취소할 수 없습니다.');
     if (!QUEUED.includes(reservation.currentStatus)) throw new HttpsError('failed-precondition', '조리가 시작되기 전 예약만 취소할 수 있습니다.');
     const previousSnapshot = snapshotState(reservation);
     await normalizeQueue(transaction, { removeId: id });
     const added = await addReservationEvent(transaction, ref, reservation, { eventNo, type: 'cancel', actorType: 'customer', actorUid: null, actorName: '본인', operationId, previousSnapshot, undoable: false });
     transaction.update(ref, { currentStatus: 'cancelled', teamsAhead: null, cancelMemo: '본인 취소', lastEventId: added.eventRef.id, updatedAt: FieldValue.serverTimestamp() });
   });
-  await writeRtdbLog('reservations', { action: 'cancel', reservationId: id, actorType: 'customer' });
+  await writeRtdbLogSafely('reservations', { action: 'cancel', reservationId: id, actorType: 'customer' });
   return { ok: true };
 });
 
@@ -525,20 +562,23 @@ export const staffAction = checkedCall(async (request) => {
     if (!snapshot.exists) throw new HttpsError('not-found', '예약이 없습니다.');
     const reservation = snapshot.data();
     const settings = (await transaction.get(SETTINGS_REF)).data();
+    if (action === 'cancel' && reservation.paymentStatus === 'paid') throw new HttpsError('failed-precondition', '결제 완료 예약은 환불 확인이 필요해 온라인에서 취소할 수 없습니다.');
     const previousSnapshot = snapshotState(reservation);
     let nextStatus = action === 'cooking_start' ? 'preparing' : action === 'cooking_complete' ? 'preparing' : action === 'pickup' ? 'picked_up' : action === 'no_show' ? 'no_show' : action === 'cancel' ? 'cancelled' : 'waiting';
     let lateSeconds = null;
-    if (action === 'cooking_start' && reservation.currentStatus !== 'called') {
-      throw new HttpsError('failed-precondition', '지금 조리할 수 있는 예약만 조리 시작 처리할 수 있습니다.');
+    if (action === 'cooking_start' && reservation.currentStatus !== 'waiting') {
+      throw new HttpsError('failed-precondition', '대기 중인 예약만 조리 시작 처리할 수 있습니다.');
     } else if (action === 'cooking_complete' && reservation.currentStatus !== 'preparing') {
       throw new HttpsError('failed-precondition', '조리 중인 예약만 조리 완료할 수 있습니다.');
     } else if (reservation.currentStatus === 'no_show' && action === 'pickup') {
       lateSeconds = Math.floor((Date.now() - reservation.missedAt.toMillis()) / 1000);
       if (lateSeconds > Number(settings.noShowGraceSeconds || 60)) throw new HttpsError('failed-precondition', '미수령 후 수령 가능 시간이 지났습니다.');
     } else if (!ACTIVE.includes(reservation.currentStatus)) throw new HttpsError('failed-precondition', '현재 상태에서는 처리할 수 없습니다.');
-    if (['no_show', 'hold'].includes(action) && reservation.currentStatus !== 'called') throw new HttpsError('failed-precondition', '지금 차례인 예약만 처리할 수 있습니다.');
+    if (action === 'pickup' && reservation.currentStatus !== 'ready') throw new HttpsError('failed-precondition', '조리 완료된 예약만 수령 처리할 수 있습니다.');
+    if (action === 'no_show' && reservation.currentStatus !== 'ready') throw new HttpsError('failed-precondition', '조리 완료된 예약만 미수령 처리할 수 있습니다.');
+    if (action === 'hold' && !['waiting', 'preparing'].includes(reservation.currentStatus)) throw new HttpsError('failed-precondition', '대기 중인 예약만 보류할 수 있습니다.');
     if (action === 'hold') {
-      if (reservation.holdCount >= Number(settings.maxHoldCount || 2)) throw new HttpsError('failed-precondition', '보류 최대 횟수를 넘었습니다.');
+      if (reservation.holdCount >= Number(settings.maxHoldCount ?? 2)) throw new HttpsError('failed-precondition', '보류 최대 횟수를 넘었습니다.');
       const active = await transaction.get(db.collection('reservations').where('currentStatus', 'in', ACTIVE));
       if (active.size <= 1) throw new HttpsError('failed-precondition', '대기 팀이 1팀뿐이라 보류할 수 없습니다.');
     }
@@ -570,7 +610,7 @@ export const staffAction = checkedCall(async (request) => {
     transaction.update(ref, updates);
     transaction.set(operationRef, { result: { ok: true }, createdAt: FieldValue.serverTimestamp() });
   });
-  await writeRtdbLog('reservations', { action, reservationId, actorUid: profile.uid, actorName: profile.name, allCompleted: completionResult.allCompleted, remainingCount: completionResult.remainingCount });
+  await writeRtdbLogSafely('reservations', { action, reservationId, actorUid: profile.uid, actorName: profile.name, allCompleted: completionResult.allCompleted, remainingCount: completionResult.remainingCount });
   if (completedReservation) {
     try { await sendReadyNotification(reservationId, completedReservation); }
     catch (error) { console.error('Ready notification delivery failed', { reservationId, message: error.message }); }
@@ -614,7 +654,7 @@ export const setSoldOut = checkedCall(async (request) => {
       const eventNo = await allocateNumber('reservationEvent', 'H');
       await db.runTransaction(async (transaction) => {
         const fresh = await transaction.get(document.ref);
-        if (!fresh.exists || !QUEUED.includes(fresh.data().currentStatus)) return;
+        if (!fresh.exists || !QUEUED.includes(fresh.data().currentStatus) || fresh.data().paymentStatus === 'paid') return;
         const reservation = fresh.data();
         const added = await addReservationEvent(transaction, document.ref, reservation, { eventNo, type: 'cancel', actorType: 'staff', actorUid: profile.uid, actorName: profile.name, operationId, previousSnapshot: snapshotState(reservation), memo: '재료 소진', undoable: true });
         transaction.update(document.ref, { currentStatus: 'cancelled', teamsAhead: null, cancelMemo: '재료 소진', lastEventId: added.eventRef.id, updatedAt: FieldValue.serverTimestamp() });
@@ -629,6 +669,7 @@ export const setSoldOut = checkedCall(async (request) => {
 export const updateSettings = checkedCall(async (request) => {
   const profile = await getProfile(request, 'admin');
   const data = request.data || {};
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?[+-]\d{2}:\d{2}$/.test(String(data.reservationStartAt || '')) || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?[+-]\d{2}:\d{2}$/.test(String(data.reservationEndAt || ''))) throw new HttpsError('invalid-argument', '접수 시각에는 시간대 정보가 필요합니다.');
   const start = new Date(data.reservationStartAt);
   const end = new Date(data.reservationEndAt);
   if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || end <= start) throw new HttpsError('invalid-argument', '접수 시작·마감 시각을 확인해 주세요.');
@@ -639,9 +680,9 @@ export const updateSettings = checkedCall(async (request) => {
   const updates = {
     eventName, serviceName, notice: String(data.notice || '').trim().slice(0, 100),
     reservationStartAt: Timestamp.fromDate(start), reservationEndAt: Timestamp.fromDate(end), acceptingReservations: data.acceptingReservations === true,
-    noShowGraceSeconds: Math.max(10, Math.min(600, Number(data.noShowGraceSeconds) || 60)),
-    noShowListSeconds: Math.max(30, Math.min(3600, Number(data.noShowListSeconds) || 180)),
-    maxHoldCount: Math.max(0, Math.min(10, Number(data.maxHoldCount) || 2)), updatedAt: FieldValue.serverTimestamp()
+    noShowGraceSeconds: Math.max(10, Math.min(600, Number.isFinite(Number(data.noShowGraceSeconds)) ? Number(data.noShowGraceSeconds) : 60)),
+    noShowListSeconds: Math.max(30, Math.min(3600, Number.isFinite(Number(data.noShowListSeconds)) ? Number(data.noShowListSeconds) : 180)),
+    maxHoldCount: Math.max(0, Math.min(10, Number.isFinite(Number(data.maxHoldCount)) ? Number(data.maxHoldCount) : 2)), updatedAt: FieldValue.serverTimestamp()
   };
   await SETTINGS_REF.set(updates, { merge: true });
   await writeOperationEvent({ type: '설정 변경', actorUid: profile.uid, actorNameSnapshot: profile.name, content: JSON.stringify({ ...updates, reservationStartAt: start.toISOString(), reservationEndAt: end.toISOString(), updatedAt: undefined }), operationId: parseOperationId(data.operationId) });

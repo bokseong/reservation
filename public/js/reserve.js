@@ -1,7 +1,7 @@
 import { functions, ensureAppCheck } from './firebase.js?v=20261117-1';
 import { httpsCallable } from 'https://www.gstatic.com/firebasejs/13.2.0/firebase-functions.js';
 import { qs, show, escapeHtml, customerToken, operationId, friendlyError, showToast, setBusy } from './shared.js';
-import { availableMenuItems, formatPrice } from './menu.js';
+import { formatPrice } from './menu.js';
 
 const STORAGE_KEY = 'bokseong-reservation-sessions-v2';
 const LEGACY_STORAGE_KEY = 'bokseong-reservation-session-v1';
@@ -75,7 +75,7 @@ async function initialize() {
     const response = await getPublicSettings();
     settings = response.data;
     qs('#reserve-subtitle').textContent = `${settings.eventName || '복성고 학술문화제'} · ${settings.serviceName || '먹거리 부스'}`;
-    const menus = availableMenuItems();
+    const menus = Array.isArray(settings.menus) ? settings.menus : [];
     availableMenus = menus;
     renderMenus();
     const notice = qs('#reserve-notice');

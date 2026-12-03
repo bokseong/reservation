@@ -3,7 +3,7 @@ import { auth, db } from './firebase-staff.js?v=20261117-1';
 import { signInWithEmailAndPassword, signInWithPopup, GoogleAuthProvider, signOut, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/13.2.0/firebase-auth.js';
 import { collection, doc, onSnapshot, orderBy, query } from 'https://www.gstatic.com/firebasejs/13.2.0/firebase-firestore.js';
 import { httpsCallable } from 'https://www.gstatic.com/firebasejs/13.2.0/firebase-functions.js';
-import { qs, qsa, show, escapeHtml, friendlyError, showToast, operationId, formatDateTime, toDateTimeLocal, setBusy } from './shared.js';
+import { qs, qsa, show, escapeHtml, friendlyError, showToast, operationId, formatDateTime, toDateTimeLocal, seoulDateTimeToIso, setBusy } from './shared.js';
 
 const getStaffSession = httpsCallable(functions, 'getStaffSession');
 const updateSettings = httpsCallable(functions, 'updateSettings');
@@ -79,7 +79,7 @@ qsa('[data-settings-tab]').forEach((button) => button.addEventListener('click', 
 qs('#event-settings-form').addEventListener('submit', async (event) => {
   event.preventDefault(); const button = event.submitter; const form = new FormData(event.currentTarget); setBusy(button, true);
   try {
-    await updateSettings({ eventName: form.get('eventName'), serviceName: form.get('serviceName'), notice: form.get('notice'), reservationStartAt: form.get('reservationStartAt'), reservationEndAt: form.get('reservationEndAt'), noShowGraceSeconds: Number(form.get('noShowGraceSeconds')), noShowListSeconds: Number(form.get('noShowListSeconds')), maxHoldCount: Number(form.get('maxHoldCount')), acceptingReservations: event.currentTarget.elements.acceptingReservations.checked, operationId: operationId() });
+    await updateSettings({ eventName: form.get('eventName'), serviceName: form.get('serviceName'), notice: form.get('notice'), reservationStartAt: seoulDateTimeToIso(form.get('reservationStartAt')), reservationEndAt: seoulDateTimeToIso(form.get('reservationEndAt')), noShowGraceSeconds: Number(form.get('noShowGraceSeconds')), noShowListSeconds: Number(form.get('noShowListSeconds')), maxHoldCount: Number(form.get('maxHoldCount')), acceptingReservations: event.currentTarget.elements.acceptingReservations.checked, operationId: operationId() });
     showToast('설정을 저장했습니다.');
   } catch (error) { showToast(friendlyError(error), 5000); } finally { setBusy(button, false); }
 });

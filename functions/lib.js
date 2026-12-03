@@ -14,7 +14,10 @@ export function normalizeName(input) {
 
 export function csvEscape(value) {
   if (value == null) return '';
-  const string = String(value);
+  let string = String(value);
+  // Spreadsheet programs can interpret cells beginning with these characters
+  // as formulas. Preserve the visible value while forcing text interpretation.
+  if (/^[\t\r\n ]*[=+\-@]/.test(string)) string = `'${string}`;
   return /[",\r\n]/.test(string) ? `"${string.replace(/"/g, '""')}"` : string;
 }
 

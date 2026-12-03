@@ -25,3 +25,7 @@ test('CSV 특수문자를 Excel 호환 형식으로 이스케이프한다', () =
   assert.equal(csvRows(['이름', '메모'], [['김복성', '가,나']]), '이름,메모\r\n김복성,"가,나"');
 });
 
+test('CSV 수식으로 해석될 수 있는 값은 텍스트로 내보낸다', () => {
+  for (const value of ['=1+1', '+1', '-1', '@SUM(A1)', ' \t=1+1']) assert.ok(csvEscape(value).startsWith("'"));
+});
+
