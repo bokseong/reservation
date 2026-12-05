@@ -492,16 +492,22 @@ export const getCustomerReservation = checkedCall(async (request) => {
 export const registerNotificationDevice = checkedCall(async (request) => {
   const reservationId = String(request.data?.reservationId || '');
   const customerToken = String(request.data?.customerToken || '');
+  const deviceKey = String(request.data?.deviceKey || '');
   const fcmToken = String(request.data?.fcmToken || '');
   if (!reservationId || !/^[0-9a-f]{64}$/i.test(customerToken)) throw new HttpsError('invalid-argument', '예약 token이 올바르지 않습니다.');
+  if (!/^[0-9a-f]{64}$/i.test(deviceKey)) throw new HttpsError('invalid-argument', '기기 식별키가 올바르지 않습니다.');
   if (fcmToken.length < 100 || fcmToken.length > 4096) throw new HttpsError('invalid-argument', '푸시 알림 token이 올바르지 않습니다.');
   const reservationRef = db.doc(`reservations/${reservationId}`);
-  const reservation = await reservationRef.get();
-  if (!reservation.exists || reservation.data().customerTokenHash !== hashToken(customerToken)) throw new HttpsError('permission-denied', '최초 예약 기기에서만 알림을 연결할 수 있습니다.');
   const deviceRef = reservationRef.collection('notificationTokens').doc(hashToken(fcmToken));
-  const devices = await reservationRef.collection('notificationTokens').get();
-  if (!devices.docs.some((item) => item.id === deviceRef.id) && devices.size >= 5) throw new HttpsError('resource-exhausted', '예약당 알림 기기는 최대 5대까지 등록할 수 있습니다.');
-  await deviceRef.set({ fcmToken, createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  await db.runTransaction(async (transaction) => {
+    const [reservation, devices] = await Promise.all([transaction.get(reservationRef), transaction.get(reservationRef.collection('notificationTokens'))]);
+    if (!reservation.exists || reservation.data().customerTokenHash !== hashToken(customerToken)) throw new HttpsError('permission-denied', '최초 예약 기기에서만 알림을 연결할 수 있습니다.');
+    const deviceKeyHash = hashToken(deviceKey);
+    if (reservation.data().notificationDeviceKeyHash && reservation.data().notificationDeviceKeyHash !== deviceKeyHash) throw new HttpsError('permission-denied', '알림은 최초 예약 기기에서만 받을 수 있습니다.');
+    for (const document of devices.docs) if (document.id !== deviceRef.id) transaction.delete(document.ref);
+    transaction.set(reservationRef, { notificationDeviceKeyHash: deviceKeyHash, notificationDeviceRegisteredAt: FieldValue.serverTimestamp() }, { merge: true });
+    transaction.set(deviceRef, { fcmToken, createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  });
   return { ok: true };
 });
 

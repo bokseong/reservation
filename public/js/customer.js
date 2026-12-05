@@ -4,6 +4,7 @@ import { qs, show, escapeHtml, operationId, friendlyError, showToast, setBusy } 
 
 const STORAGE_KEY = 'bokseong-reservation-sessions-v2';
 const LEGACY_STORAGE_KEY = 'bokseong-reservation-session-v1';
+const DEVICE_KEY_STORAGE = 'bokseong-reservation-device-key-v1';
 const lookupReservation = httpsCallable(functions, 'lookupReservation');
 const getCustomerReservation = httpsCallable(functions, 'getCustomerReservation');
 const cancelReservation = httpsCallable(functions, 'cancelOwnReservation');
@@ -19,6 +20,15 @@ let messaging = null;
 let foregroundMessageListener = false;
 let recoveredReservations = [];
 let noShowTimer = null;
+
+function deviceKey() {
+  let value = localStorage.getItem(DEVICE_KEY_STORAGE);
+  if (!/^[0-9a-f]{64}$/i.test(value || '')) {
+    value = [...crypto.getRandomValues(new Uint8Array(32))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+    localStorage.setItem(DEVICE_KEY_STORAGE, value);
+  }
+  return value;
+}
 
 function readSessions() {
   try {
@@ -70,9 +80,9 @@ async function initialize() {
     await loadSettings();
     if (session?.reservationId && session?.token) startTokenPolling();
     else if (session?.studentId && session?.studentName) startRecoveredPolling();
-    else showForm();
+    else showLanding();
   } catch (error) {
-    showForm();
+    showLanding();
     showToast(friendlyError(error), 6000);
   } finally {
     show(qs('#loading-view'), false);
@@ -93,7 +103,7 @@ async function registerPushDevice(requestPermission = false) {
   messaging ||= messagingSdk.getMessaging(app);
   const fcmToken = await messagingSdk.getToken(messaging, { vapidKey: webPushCertificateKey, serviceWorkerRegistration: registration });
   if (!fcmToken) throw new Error('푸시 알림 기기를 등록하지 못했습니다.');
-  await registerNotificationDevice({ reservationId: session.reservationId, customerToken: session.token, fcmToken, operationId: operationId() });
+  await registerNotificationDevice({ reservationId: session.reservationId, customerToken: session.token, deviceKey: deviceKey(), fcmToken, operationId: operationId() });
   saveSession({ ...session, notificationEnabled: true });
 
   if (!foregroundMessageListener) {
@@ -132,7 +142,14 @@ function renderSettings() {
 }
 
 function showForm() {
+  show(qs('#landing-view'), false);
   show(qs('#form-view'), true);
+  show(qs('#reservation-view'), false);
+}
+
+function showLanding() {
+  show(qs('#landing-view'), true);
+  show(qs('#form-view'), false);
   show(qs('#reservation-view'), false);
 }
 
@@ -146,7 +163,7 @@ function startTokenPolling() {
     } catch (error) {
       if (error?.code?.includes('not-found') || error?.code?.includes('permission-denied')) {
         saveSession(null);
-        if (session?.token) startTokenPolling(); else showForm();
+        if (session?.token) startTokenPolling(); else showLanding();
       }
       else showToast(friendlyError(error));
     }
@@ -175,10 +192,11 @@ function renderReservation(reservation, recovered) {
   if (['picked_up', 'cancelled'].includes(reservation.currentStatus)) {
     saveSession(null);
     clearInterval(recoveredTimer);
-    if (session?.token) startTokenPolling(); else showForm();
+    if (session?.token) startTokenPolling(); else showLanding();
     showToast(reservation.currentStatus === 'picked_up' ? '수령 처리가 완료되어 이 기기의 예약 표시를 정리했습니다.' : '처리된 예약이라 화면에서 정리했습니다.');
     return;
   }
+  show(qs('#landing-view'), false);
   show(qs('#form-view'), false);
   show(qs('#reservation-view'), true);
   qs('#reservation-no').textContent = reservation.reservationNo;
@@ -273,20 +291,26 @@ qs('#cancel-dialog').addEventListener('close', async () => {
     setBusy(qs('#cancel-button'), true);
     await cancelReservation({ reservationId: session.reservationId, customerToken: session.token, operationId: operationId() });
     saveSession(null);
-    showForm();
+    showLanding();
     showToast('예약이 취소되었습니다.');
   } catch (error) { showToast(friendlyError(error), 5000); }
   finally { setBusy(qs('#cancel-button'), false); }
 });
 
 qs('#forget-button').addEventListener('click', () => {
-  sessions = []; session = null; recoveredReservations = []; localStorage.removeItem(STORAGE_KEY); localStorage.removeItem(LEGACY_STORAGE_KEY); clearInterval(recoveredTimer); showForm(); showToast('이 폰에 저장된 예약 정보를 지웠어요.');
+  sessions = []; session = null; recoveredReservations = []; localStorage.removeItem(STORAGE_KEY); localStorage.removeItem(LEGACY_STORAGE_KEY); clearInterval(recoveredTimer); showLanding(); showToast('이 폰의 예약 기억을 지웠어요.');
 });
 
 qs('#saved-reservations').addEventListener('click', (event) => {
   const button = event.target.closest('[data-saved-reservation]');
   if (button) selectSession(button.dataset.savedReservation);
 });
+
+qs('#show-lookup-button').addEventListener('click', () => {
+  showForm();
+  setTimeout(() => qs('#student-id')?.focus(), 100);
+});
+qs('#back-home-button').addEventListener('click', showLanding);
 
 initialize();
 
