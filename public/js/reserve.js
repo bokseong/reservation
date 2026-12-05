@@ -1,7 +1,7 @@
 import { functions, ensureAppCheck } from './firebase.js?v=20261117-1';
 import { httpsCallable } from 'https://www.gstatic.com/firebasejs/13.2.0/firebase-functions.js';
 import { qs, show, escapeHtml, customerToken, operationId, friendlyError, showToast, setBusy } from './shared.js';
-import { formatPrice } from './menu.js';
+import { availableMenuItems, formatPrice } from './menu.js';
 
 const STORAGE_KEY = 'bokseong-reservation-sessions-v2';
 const LEGACY_STORAGE_KEY = 'bokseong-reservation-session-v1';
@@ -12,6 +12,44 @@ let settings = null;
 let selectedItems = new Map();
 let availableMenus = [];
 let currentStep = 1;
+
+const CONNECTION_WAIT_MESSAGE = '인터넷 연결중입니다. 잠시만 기다려 주세요.';
+
+function isConnectionError(error) {
+  const code = String(error?.code || '').replace('functions/', '');
+  return ['unavailable', 'deadline-exceeded', 'internal', 'unknown'].includes(code)
+    || /network|fetch|internet|connection/i.test(String(error?.message || ''));
+}
+
+function renderReservationScreen() {
+  const menus = Array.isArray(settings?.menus) && settings.menus.length ? settings.menus : availableMenuItems();
+  availableMenus = menus;
+  renderMenus();
+  const notice = qs('#reserve-notice');
+  notice.textContent = settings?.notice || '';
+  show(notice, Boolean(settings?.notice));
+  qs('#reserve-submit').disabled = menus.length === 0;
+  qs('#reserve-state').textContent = settings?.backendUnavailable
+    ? '메뉴를 미리 선택할 수 있습니다. 예약을 완료하려면 인터넷 연결이 필요합니다.'
+    : settings?.acceptingNow ? '' : '현재 새 예약 접수가 중지되었습니다. 기존 예약은 조회할 수 있습니다.';
+  show(qs('#reserve-state'), Boolean(settings?.backendUnavailable) || !settings?.acceptingNow);
+  show(qs('#reserve-card'), true);
+  updateSummary();
+}
+
+async function reconnectBackend() {
+  try {
+    await ensureAppCheck(true);
+    const response = await getPublicSettings();
+    settings = { ...response.data, backendUnavailable: false };
+    qs('#reserve-subtitle').textContent = `${settings.eventName || '복성고 학술문화제'} · ${settings.serviceName || '먹거리 부스'}`;
+    renderReservationScreen();
+    return true;
+  } catch {
+    showToast(CONNECTION_WAIT_MESSAGE, 5000);
+    return false;
+  }
+}
 
 function rememberReservation(value) {
   let sessions = [];
@@ -73,20 +111,14 @@ async function initialize() {
   try {
     await ensureAppCheck();
     const response = await getPublicSettings();
-    settings = response.data;
+    settings = { ...response.data, backendUnavailable: false };
     qs('#reserve-subtitle').textContent = `${settings.eventName || '복성고 학술문화제'} · ${settings.serviceName || '먹거리 부스'}`;
-    const menus = Array.isArray(settings.menus) ? settings.menus : [];
-    availableMenus = menus;
-    renderMenus();
-    const notice = qs('#reserve-notice');
-    notice.textContent = settings.notice || '';
-    show(notice, Boolean(settings.notice));
-    qs('#reserve-submit').disabled = !settings.acceptingNow || menus.length === 0;
-    qs('#reserve-state').textContent = settings.acceptingNow ? '' : '현재 새 예약 접수가 중지되었습니다. 기존 예약은 조회할 수 있습니다.';
-    show(qs('#reserve-state'), !settings.acceptingNow);
-    show(qs('#reserve-card'), true);
-    updateSummary();
-  } catch (error) { showToast(friendlyError(error), 6000); }
+    renderReservationScreen();
+  } catch {
+    settings = { acceptingNow: true, backendUnavailable: true, menus: availableMenuItems() };
+    renderReservationScreen();
+    showToast(CONNECTION_WAIT_MESSAGE, 5000);
+  }
   finally { show(qs('#reserve-loading'), false); }
 }
 
@@ -137,11 +169,13 @@ qs('#reserve-form').addEventListener('submit', async (event) => {
   const token = customerToken();
   setBusy(button, true);
   try {
+    if (settings?.backendUnavailable && !(await reconnectBackend())) return;
+    if (!settings?.acceptingNow) { showToast('현재 새 예약 접수가 중지되었습니다.'); return; }
     const response = await createReservation({ items, studentId, studentName, customerToken: token, operationId: operationId() });
     rememberReservation({ reservationId: response.data.reservation.id, token, reservationNo: response.data.reservation.reservationNo, menuName: response.data.reservation.menuName });
     const payment = await startReservationPayment({ reservationId: response.data.reservation.id, customerToken: token });
     location.assign(payment.data.paymentUrl);
-  } catch (error) { showToast(friendlyError(error), 5000); }
+  } catch (error) { showToast(isConnectionError(error) ? CONNECTION_WAIT_MESSAGE : friendlyError(error), 5000); }
   finally { setBusy(button, false); }
 });
 
