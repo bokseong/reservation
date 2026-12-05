@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeStudentId, normalizeName, csvEscape, csvRows } from '../functions/lib.js';
+import { normalizeStudentId, normalizeName, normalizeReservationAccessCode, csvEscape, csvRows } from '../functions/lib.js';
 
 test('4자리 학번을 그대로 정규화한다', () => {
   assert.equal(normalizeStudentId('2315'), '2315');
@@ -17,6 +17,13 @@ test('허용 범위를 벗어난 학년과 반을 거부한다', () => {
 
 test('이름의 앞뒤 공백과 중복 공백을 정리한다', () => {
   assert.equal(normalizeName('  김  복성  '), '김 복성');
+});
+
+test('예약 조회 코드는 구분 기호를 정리하고 형식을 제한한다', () => {
+  assert.equal(normalizeReservationAccessCode('abcd-0123-ef45-6789'), 'ABCD0123EF456789');
+  assert.equal(normalizeReservationAccessCode('ABCD 0123 EF45 6789'), 'ABCD0123EF456789');
+  assert.throws(() => normalizeReservationAccessCode('ABCD-0123'));
+  assert.throws(() => normalizeReservationAccessCode('ZZZZ-0123-EF45-6789'));
 });
 
 test('CSV 특수문자를 Excel 호환 형식으로 이스케이프한다', () => {

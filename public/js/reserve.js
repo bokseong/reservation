@@ -172,7 +172,7 @@ qs('#reserve-form').addEventListener('submit', async (event) => {
     if (settings?.backendUnavailable && !(await reconnectBackend())) return;
     if (!settings?.acceptingNow) { showToast('현재 새 예약 접수가 중지되었습니다.'); return; }
     const response = await createReservation({ items, studentId, studentName, customerToken: token, operationId: operationId() });
-    rememberReservation({ reservationId: response.data.reservation.id, token, reservationNo: response.data.reservation.reservationNo, menuName: response.data.reservation.menuName });
+    rememberReservation({ reservationId: response.data.reservation.id, token, recoveryCode: response.data.recoveryCode, reservationNo: response.data.reservation.reservationNo, menuName: response.data.reservation.menuName });
     const payment = await startReservationPayment({ reservationId: response.data.reservation.id, customerToken: token });
     location.assign(payment.data.paymentUrl);
   } catch (error) { showToast(isConnectionError(error) ? CONNECTION_WAIT_MESSAGE : friendlyError(error), 5000); }

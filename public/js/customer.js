@@ -153,6 +153,11 @@ function showLanding() {
   show(qs('#reservation-view'), false);
 }
 
+function formatRecoveryCode(value) {
+  const code = String(value || '').replace(/[\s-]/g, '').toUpperCase();
+  return code.match(/.{1,4}/g)?.join('-') || '';
+}
+
 function startTokenPolling() {
   clearInterval(recoveredTimer);
   const reservationId = session?.reservationId;
@@ -177,7 +182,7 @@ async function startRecoveredPolling() {
   const reservationId = session?.reservationId;
   const refresh = async () => {
     try {
-      const response = await lookupReservation({ studentId: session.studentId, studentName: session.studentName, operationId: operationId(), recordLookup: false });
+      const response = await lookupReservation({ studentId: session.studentId, studentName: session.studentName, recoveryCode: session.recoveryCode, operationId: operationId(), recordLookup: false });
       recoveredReservations = (response.data.reservations || [response.data.reservation]).map((item) => ({ ...item, studentId: session.studentId, studentName: session.studentName }));
       const reservation = recoveredReservations.find((item) => item.id === session.reservationId) || response.data.reservation;
       if (session?.reservationId === reservationId) renderReservation(reservation, true);
@@ -244,6 +249,10 @@ function renderReservation(reservation, recovered) {
     qs('#notify-button').disabled = session.notificationEnabled;
   }
   show(qs('#readonly-hint'), recovered);
+  const recoveryCodeNote = qs('#recovery-code-note');
+  const recoveryCode = formatRecoveryCode(session?.recoveryCode);
+  qs('#reservation-recovery-code').textContent = recoveryCode;
+  show(recoveryCodeNote, Boolean(recoveryCode));
   if (!recovered && session?.token) saveSession({ ...session, reservationNo: reservation.reservationNo, menuName: reservation.menuName });
   renderSavedReservations();
   if (status === 'no_show') noShowTimer = setTimeout(() => renderReservation(reservation, recovered), 1000);
@@ -254,11 +263,12 @@ qs('#reservation-form').addEventListener('submit', async (event) => {
   const button = qs('#lookup-button');
   const studentId = qs('#student-id').value.trim();
   const studentName = qs('#student-name').value.trim();
+  const recoveryCode = qs('#recovery-code').value.trim();
   setBusy(button, true);
   try {
-    const response = await lookupReservation({ studentId, studentName, operationId: operationId(), recordLookup: true });
+    const response = await lookupReservation({ studentId, studentName, recoveryCode, operationId: operationId(), recordLookup: true });
     recoveredReservations = (response.data.reservations || [response.data.reservation]).map((item) => ({ ...item, studentId, studentName }));
-    session = { reservationId: response.data.reservation.id, studentId, studentName, recovered: true };
+    session = { reservationId: response.data.reservation.id, studentId, studentName, recoveryCode, recovered: true };
     renderReservation(response.data.reservation, true);
     startRecoveredPolling();
     showToast('예약 정보를 불러왔어요.');

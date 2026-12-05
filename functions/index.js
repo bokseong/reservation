@@ -7,7 +7,7 @@ import { getDatabase } from 'firebase-admin/database';
 import { onCall, onRequest, HttpsError } from 'firebase-functions/v2/https';
 import { defineSecret } from 'firebase-functions/params';
 import { setGlobalOptions } from 'firebase-functions/v2/options';
-import { normalizeStudentId, normalizeName, csvRows, koreaDate } from './lib.js';
+import { normalizeStudentId, normalizeName, normalizeReservationAccessCode, csvRows, koreaDate } from './lib.js';
 import { availableMenuItems, findMenu } from './menu.js';
 
 if (!getApps().length) initializeApp();
@@ -125,6 +125,12 @@ function parseOperationId(value) {
 
 function hashToken(token) {
   return createHash('sha256').update(String(token)).digest('hex');
+}
+
+function recoveryCodeForToken(token) {
+  // A code is shown only to the reservation creator and is stored as a hash.
+  // It is deterministic so a retried create request returns the same code.
+  return createHash('sha256').update(`reservation-recovery:${token}`).digest('hex').slice(0, 16).toUpperCase();
 }
 
 async function writeRtdbLog(category, data) {
@@ -342,12 +348,16 @@ export const createReservation = checkedCall(async (request) => {
   catch (error) { throw error instanceof HttpsError ? error : new HttpsError('invalid-argument', '주문 메뉴를 확인해 주세요.'); }
   if (!/^[0-9a-f]{64}$/i.test(token)) throw new HttpsError('invalid-argument', '고객 token 형식이 올바르지 않습니다.');
   const operationId = parseOperationId(request.data?.operationId);
+  const recoveryCode = recoveryCodeForToken(token);
   const reservationNo = await allocateNumber('reservation', 'R');
   const eventNo = await allocateNumber('reservationEvent', 'H');
   const result = await db.runTransaction(async (transaction) => {
     const operationRef = db.doc(`operations/${operationId}`);
     const operationSnapshot = await transaction.get(operationRef);
-    if (operationSnapshot.exists) return operationSnapshot.data().result;
+    if (operationSnapshot.exists) {
+      if (operationSnapshot.data().customerTokenHash !== hashToken(token)) throw new HttpsError('permission-denied', '예약 요청 정보가 일치하지 않습니다.');
+      return operationSnapshot.data().result;
+    }
     const settingsSnapshot = await transaction.get(SETTINGS_REF);
     if (!settingsSnapshot.exists) throw new HttpsError('failed-precondition', '행사 설정이 아직 준비되지 않았습니다.');
     const settings = settingsSnapshot.data();
@@ -372,7 +382,7 @@ export const createReservation = checkedCall(async (request) => {
       createdAt: FieldValue.serverTimestamp(), queueIndexAtCreation: null,
       estimatedWaitMinutes: null, test: false,
       currentStatus: 'payment_pending', queueOrder: null, teamsAhead: null,
-      holdCount: 0, customerUid: null, customerTokenHash: hashToken(token),
+      holdCount: 0, customerUid: null, customerTokenHash: hashToken(token), recoveryCodeHash: hashToken(recoveryCode),
       pickupAt: null, missedAt: null, cancelMemo: null, lastEventId: null,
       requiredCookUids: [], completedCookUids: [], paymentStatus: 'pending', paymentCheckoutId: null, paymentTransactionId: null
     };
@@ -381,11 +391,11 @@ export const createReservation = checkedCall(async (request) => {
     transaction.set(ref, reservation);
     const publicData = { ...publicReservation(ref.id, { ...reservation, createdAt: Timestamp.now() }) };
     const operationResult = { created: true, reservation: publicData };
-    transaction.set(operationRef, { result: operationResult, createdAt: FieldValue.serverTimestamp() });
+    transaction.set(operationRef, { result: operationResult, customerTokenHash: hashToken(token), createdAt: FieldValue.serverTimestamp() });
     return operationResult;
   });
   await writeRtdbLogSafely('reservations', { action: 'apply', reservationNo, studentIdNormalized: studentId, studentName, items: order.items, itemCount: order.itemCount, menuName: order.menuName, menuPrice: order.totalPrice });
-  return result;
+  return { ...result, recoveryCode };
 });
 
 export const startReservationPayment = checkedCall({ secrets: [reservationPaymentSecret] }, async (request) => {
@@ -459,11 +469,16 @@ export const confirmBankPayment = onRequest({ region: 'asia-northeast3', secrets
 export const lookupReservation = checkedCall(async (request) => {
   let studentId;
   let studentName;
-  try { studentId = normalizeStudentId(request.data?.studentId); studentName = normalizeName(request.data?.studentName); }
+  let recoveryCode;
+  try {
+    studentId = normalizeStudentId(request.data?.studentId);
+    studentName = normalizeName(request.data?.studentName);
+    recoveryCode = normalizeReservationAccessCode(request.data?.recoveryCode);
+  }
   catch (error) { throw new HttpsError('invalid-argument', error.message); }
   const snapshot = await db.collection('reservations').where('studentIdNormalized', '==', studentId).get();
   const documents = snapshot.docs
-    .filter((item) => item.data().studentName === studentName)
+    .filter((item) => item.data().studentName === studentName && item.data().recoveryCodeHash === hashToken(recoveryCode))
     .sort((left, right) => (right.data().createdAt?.toMillis?.() || 0) - (left.data().createdAt?.toMillis?.() || 0));
   if (!documents.length) throw new HttpsError('not-found', '학번과 이름이 일치하는 예약이 없습니다.');
   const document = documents[0];

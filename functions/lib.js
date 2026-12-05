@@ -12,6 +12,15 @@ export function normalizeName(input) {
   return value;
 }
 
+// The code is deliberately separate from a student ID or name.  Hyphens and
+// spaces are accepted only as display separators; the stored representation is
+// always 16 uppercase hexadecimal characters (64 bits of entropy).
+export function normalizeReservationAccessCode(input) {
+  const value = String(input ?? '').trim().replace(/[\s-]/g, '').toUpperCase();
+  if (!/^[A-F0-9]{16}$/.test(value)) throw new Error('예약 조회 코드를 다시 확인해 주세요.');
+  return value;
+}
+
 export function csvEscape(value) {
   if (value == null) return '';
   let string = String(value);
